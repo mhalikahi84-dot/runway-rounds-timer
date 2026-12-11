@@ -1,0 +1,336 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#eaf0f6">
+<title>تایمر نوبت‌های مدلینگ</title>
+<link rel="stylesheet" href="./interface.css">
+</head>
+<body>
+<main class="shell">
+<header>
+  <div class="identity"><span class="mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="14" r="7"/><path d="M12 14V10M10 3h4m-2 0v4m5 2 2-2"/></svg></span><h1>تایمر نوبت‌های مدلینگ</h1></div>
+  <button class="sound" id="sound" type="button" aria-pressed="true" aria-label="زنگ هشدار"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M11 5 6 9H3v6h3l5 4z"/><path id="sound-waves" d="M15 9a4 4 0 0 1 0 6m3-9a8 8 0 0 1 0 12"/></svg><span id="sound-label">صدا روشن</span></button>
+</header>
+<div class="layout">
+  <section class="panel timer-panel" id="timer" aria-label="شمارش معکوس">
+    <h2 class="phase" id="phase" aria-live="polite"></h2>
+    <div class="ring" id="ring"><div class="dial"><div class="time" role="timer" id="time">۰۱:۰۰</div><p class="status" id="status" role="status">آمادهٔ شروع</p></div></div>
+    <div class="controls"><button type="button" class="primary" id="start">شروع</button><button type="button" id="reset" disabled>از اول</button></div>
+    <p class="note"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 6-2 7-2 8h16c0-1-2-2-2-8m-8 12a2 2 0 0 0 4 0"/></svg>آهنگ در ۱۰ ثانیهٔ پایانی هر نوبت پخش می‌شود.</p>
+  </section>
+  <section class="panel schedule-panel" aria-labelledby="schedule-title">
+    <div class="schedule-head"><h2 id="schedule-title">برنامهٔ نوبت‌ها</h2><p id="total"></p></div>
+    <form id="schedule"><fieldset id="settings" aria-label="ویرایش برنامه"><div class="rows" id="rows"></div><button class="add" type="button" id="add"><span aria-hidden="true">+</span> افزودن بخش</button></fieldset></form>
+  </section>
+</div>
+</main>
+<script>
+const byId = id => document.getElementById(id);
+const number = new Intl.NumberFormat('fa-IR', {useGrouping:false});
+const fa = value => number.format(value);
+const clockPart = new Intl.NumberFormat('fa-IR', {minimumIntegerDigits:2,useGrouping:false});
+const groups = [{minutes:1,count:10},{minutes:10,count:5}];
+const warningMs = 10000;
+let mode = 'ready';
+let groupIndex = 0;
+let round = 1;
+let remaining = duration();
+let deadline = 0;
+let warned = false;
+let earlyWarned = false;
+let interval;
+let soundEnabled = true;
+let audioContext;
+let alarmBuffer;
+let alarmLoading;
+const sounding = new Set();
+const alarmBytes = fetch('./position-alarm.mp3').then(response => {
+  if (!response.ok) throw new Error('Alarm audio unavailable');
+  return response.arrayBuffer();
+}).catch(() => null);
+let wakeLock;
+let pendingWakeLock = false;
+let lastGroup = null;
+
+function duration() {
+  return groups[groupIndex].minutes * 60000;
+}
+
+function earlyMinutes(group) {
+  return group.earlyMinutes ?? (group.minutes === 10 ? 2 : 0);
+}
+
+function audio() {
+  try {
+    const Audio = window.AudioContext || window.webkitAudioContext;
+    if (!Audio) return;
+    audioContext ??= new Audio();
+    if (audioContext.state !== 'running') audioContext.resume().catch(() => {});
+    alarmLoading ??= alarmBytes.then(async bytes => {
+      if (bytes) alarmBuffer = await audioContext.decodeAudioData(bytes);
+    }).catch(() => {});
+  } catch {}
+}
+
+function trackSound(node) {
+  sounding.add(node);
+  node.onended = () => sounding.delete(node);
+}
+
+function silence() {
+  for (const node of sounding) node.stop();
+  sounding.clear();
+}
+
+function playFinalAlarm() {
+  if (!soundEnabled || audioContext?.state !== 'running') return;
+  const secondsLeft = (deadline - Date.now()) / 1000;
+  if (secondsLeft <= 0) return;
+  silence();
+  if (!alarmBuffer) {
+    chime();
+    return;
+  }
+  const source = audioContext.createBufferSource();
+  const start = audioContext.currentTime;
+  source.buffer = alarmBuffer;
+  source.connect(audioContext.destination);
+  source.start(start, Math.max(0, 10 - secondsLeft));
+  source.stop(start + secondsLeft);
+  trackSound(source);
+}
+
+function chime() {
+  if (!soundEnabled || audioContext?.state !== 'running') return;
+  const start = audioContext.currentTime;
+  [0, .23, .46].forEach((delay, index) => {
+    const oscillator = audioContext.createOscillator();
+    const gain = audioContext.createGain();
+    const at = start + delay;
+    oscillator.frequency.value = index === 2 ? 1047 : 784;
+    gain.gain.setValueAtTime(.001, at);
+    gain.gain.exponentialRampToValueAtTime(.24, at + .025);
+    gain.gain.exponentialRampToValueAtTime(.001, at + .19);
+    oscillator.connect(gain).connect(audioContext.destination);
+    oscillator.start(at);
+    oscillator.stop(at + .2);
+    trackSound(oscillator);
+  });
+}
+
+async function keepScreenOn() {
+  if (!navigator.wakeLock || wakeLock || pendingWakeLock ||
+      mode !== 'running' || document.hidden) return;
+  pendingWakeLock = true;
+  try {
+    const lock = await navigator.wakeLock.request('screen');
+    if (mode !== 'running') {
+      await lock.release();
+      return;
+    }
+    wakeLock = lock;
+    lock.addEventListener('release', () => {
+      if (wakeLock === lock) wakeLock = null;
+    });
+  } catch {} finally {
+    pendingWakeLock = false;
+  }
+}
+
+function stopTicking() {
+  clearInterval(interval);
+  silence();
+  wakeLock?.release().catch(() => {});
+  wakeLock = null;
+}
+
+function render() {
+  const seconds = Math.ceil(remaining / 1000);
+  const warning = (mode === 'running' || mode === 'paused') && (warned || earlyWarned);
+  byId('time').textContent = clockPart.format(Math.floor(seconds / 60)) + ':' + clockPart.format(seconds % 60);
+  byId('ring').style.setProperty('--level', (100 * remaining / duration()) + '%');
+  byId('timer').classList.toggle('warning', warning);
+  const statuses = {ready:'آمادهٔ شروع',running:'در حال اجرا',paused:'مکث',done:'همهٔ نوبت‌ها تمام شد'};
+  if (earlyWarned) statuses.running = 'نزدیک به پایان نوبت';
+  if (warned) statuses.running = '۱۰ ثانیهٔ پایانی · آمادهٔ تغییر پوزیشن';
+  setText('status', statuses[mode]);
+  setText('phase', 'بخش ' + fa(groupIndex + 1) + ' · نوبت ' + fa(round) + ' از ' + fa(groups[groupIndex].count));
+  setText('start', {ready:'شروع',running:'مکث',paused:'ادامه',done:'شروع دوباره'}[mode]);
+  byId('reset').disabled = mode === 'ready';
+  byId('settings').disabled = mode === 'running' || mode === 'paused';
+  if (lastGroup !== groupIndex) {
+    document.querySelectorAll('.row').forEach((row, index) => row.classList.toggle('active', index === groupIndex));
+    lastGroup = groupIndex;
+  }
+}
+
+function setText(id, value) {
+  const element = byId(id);
+  if (element.textContent !== value) element.textContent = value;
+}
+
+function tick() {
+  if (mode !== 'running') return;
+  const now = Date.now();
+  if (now >= deadline) silence();
+  while (now >= deadline) {
+    if (round < groups[groupIndex].count) {
+      round++;
+    } else if (groupIndex + 1 < groups.length) {
+      groupIndex++;
+      round = 1;
+    } else {
+      mode = 'done';
+      remaining = 0;
+      stopTicking();
+      render();
+      return;
+    }
+    deadline += duration();
+    warned = false;
+    earlyWarned = false;
+  }
+  remaining = deadline - now;
+  if (remaining <= warningMs) {
+    if (!warned) {
+      warned = true;
+      playFinalAlarm();
+    }
+  } else if (!earlyWarned && remaining <= earlyMinutes(groups[groupIndex]) * 60000) {
+    earlyWarned = true;
+    chime();
+  }
+  render();
+}
+
+function resetTimer() {
+  mode = 'ready';
+  stopTicking();
+  groupIndex = 0;
+  round = 1;
+  remaining = duration();
+  warned = false;
+  earlyWarned = false;
+  render();
+}
+
+function readWholeNumber(input) {
+  const digits = input.value.trim().replace(/[۰-۹٠-٩]/g, digit => String(digit.charCodeAt(0) % 16));
+  return /^[0-9]+$/.test(digits) ? Number(digits) : NaN;
+}
+
+function updateTotal() {
+  byId('total').textContent = fa(groups.reduce((sum, group) => sum + group.minutes * group.count, 0)) + ' دقیقه';
+}
+
+function renderGroups() {
+  byId('rows').replaceChildren();
+  groups.forEach((group, index) => {
+    const row = document.createElement('div');
+    row.className = 'row';
+    row.innerHTML = '<div class="row-head"><h3>بخش ' + fa(index + 1) +
+      '</h3><button class="remove" type="button" aria-label="حذف بخش ' + fa(index + 1) +
+      '">×</button></div><div class="fields"><label>مدت هر نوبت (دقیقه)<input required type="text" inputmode="numeric" maxlength="3"></label>' +
+      '<label>تعداد نوبت<input required type="text" inputmode="numeric" maxlength="2"></label>' +
+      '<label class="early-field"><span>هشدار اضافه <small>دقیقه مانده · ۰ یعنی خاموش</small></span><input required type="text" inputmode="numeric" maxlength="3"></label></div>';
+    const remove = row.querySelector('button');
+    remove.disabled = groups.length === 1;
+    remove.addEventListener('click', () => {
+      groups.splice(index, 1);
+      renderGroups();
+      byId('add').focus();
+    });
+    const inputs = row.querySelectorAll('input');
+    const earlyInput = inputs[2];
+    let earlyIsEdited = group.earlyMinutes != null;
+    const fields = ['minutes', 'count', 'earlyMinutes'];
+    const validEarly = value => value >= 0 && value < group.minutes;
+    const earlyError = 'زمان هشدار باید از مدت نوبت کمتر باشد. برای خاموش کردن، صفر وارد کنید.';
+    inputs.forEach((input, fieldIndex) => {
+      const field = fields[fieldIndex];
+      const isEarly = field === 'earlyMinutes';
+      const displayValue = () => fa(isEarly ? earlyMinutes(group) : group[field]);
+      input.value = displayValue();
+      input.addEventListener('input', () => {
+        if (isEarly) earlyIsEdited = true;
+        const value = readWholeNumber(input);
+        const valid = isEarly ? validEarly(value) : value >= 1 && value <= (field === 'minutes' ? 999 : 99);
+        input.setCustomValidity(valid ? '' : isEarly ? earlyError : 'یک عدد صحیح بزرگ‌تر از صفر وارد کنید.');
+        if (valid) {
+          group[field] = value;
+          if (field === 'minutes') {
+            if (!earlyIsEdited) earlyInput.value = fa(earlyMinutes(group));
+            const earlyValue = readWholeNumber(earlyInput);
+            const isValid = validEarly(earlyValue);
+            earlyInput.setCustomValidity(isValid ? '' : earlyError);
+            if (isValid && earlyIsEdited) group.earlyMinutes = earlyValue;
+          }
+          updateTotal();
+          resetTimer();
+        }
+      });
+      input.addEventListener('blur', () => {
+        if (input.validity.valid) input.value = displayValue();
+      });
+    });
+    byId('rows').append(row);
+  });
+  lastGroup = null;
+  updateTotal();
+  resetTimer();
+}
+
+byId('schedule').addEventListener('submit', event => {
+  event.preventDefault();
+  byId('start').click();
+});
+byId('start').addEventListener('click', () => {
+  if (mode === 'running') {
+    tick();
+    if (mode !== 'running') return;
+    mode = 'paused';
+    stopTicking();
+    render();
+    return;
+  }
+  if (!byId('schedule').reportValidity()) return;
+  if (mode === 'done') resetTimer();
+  if (mode === 'paused' && warned) warned = false;
+  if (soundEnabled) audio();
+  deadline = Date.now() + remaining;
+  mode = 'running';
+  interval = setInterval(tick, 100);
+  tick();
+  keepScreenOn();
+});
+byId('reset').addEventListener('click', resetTimer);
+byId('add').addEventListener('click', () => {
+  if (!byId('schedule').reportValidity()) return;
+  groups.push({minutes:5,count:1});
+  renderGroups();
+  byId('rows').lastElementChild.querySelector('input').focus();
+});
+byId('sound').addEventListener('click', () => {
+  soundEnabled = !soundEnabled;
+  if (soundEnabled) {
+    audio();
+    if (mode === 'running' && warned) playFinalAlarm();
+  } else {
+    silence();
+  }
+  byId('sound').setAttribute('aria-pressed', String(soundEnabled));
+  byId('sound-waves').setAttribute('d', soundEnabled ? 'M15 9a4 4 0 0 1 0 6m3-9a8 8 0 0 1 0 12' : 'm15 9 6 6m0-6-6 6');
+  setText('sound-label', soundEnabled ? 'صدا روشن' : 'صدا خاموش');
+});
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) {
+    tick();
+    keepScreenOn();
+  }
+});
+renderGroups();
+</script>
+</body>
+</html>
